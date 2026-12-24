@@ -61,6 +61,7 @@ pub mod engine;
 pub mod error;
 pub mod journal;
 pub mod ledger;
+mod names;
 pub mod parser;
 pub mod types;
 

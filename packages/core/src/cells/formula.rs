@@ -43,11 +43,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use once_cell::sync::OnceCell;
 use rhai::{Array, Engine, Map, Scope, AST};
 use serde_json::Value;
 
 use crate::context::context_key;
 use crate::error::{Error, Result};
+use crate::names::NameIndex;
 use crate::types::{now_millis, CallerContext, Cell, CellId, CellStatus, CellValue};
 
 /// An owned formula evaluator. Holds the compiled AST. Compiling once
@@ -89,12 +91,12 @@ impl FormulaEngine {
         // `compass`.
         let rewritten = rewrite_known_ids(&body, known_ids);
 
-        let mut engine = Engine::new();
-        register_helpers(&mut engine);
-        let ast = engine.compile(&rewritten).map_err(|e| Error::ScriptError {
-            cell: "<compile>".into(),
-            message: format!("could not compile formula: {e}"),
-        })?;
+        let ast = shared_engine()
+            .compile(&rewritten)
+            .map_err(|e| Error::ScriptError {
+                cell: "<compile>".into(),
+                message: format!("could not compile formula: {e}"),
+            })?;
         Ok(Self {
             source: Arc::from(source),
             ast: Arc::new(ast),
@@ -105,9 +107,6 @@ impl FormulaEngine {
     /// Evaluate the compiled formula with a snapshot of cell values and
     /// a caller context.
     pub fn eval(&self, cell_values: &HashMap<CellId, Value>, ctx: &CallerContext) -> Result<Value> {
-        let mut engine = Engine::new();
-        register_helpers(&mut engine);
-
         let mut scope = Scope::new();
 
         // Build the `cells` object: a rhai map keyed by cell id.
@@ -157,7 +156,7 @@ impl FormulaEngine {
         let _ = clamp_fn;
 
         // Run the AST.
-        let result = engine
+        let result = shared_engine()
             .eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &self.ast)
             .map_err(|e| Error::ScriptError {
                 cell: "<formula>".into(),
@@ -185,94 +184,50 @@ fn rewrite_known_ids(body: &str, known_ids: &[String]) -> String {
     if known_ids.is_empty() {
         return body.to_string();
     }
+    let index = NameIndex::new(known_ids.iter().map(String::as_str));
 
-    // Sort longest-first so that `compass.heading` is rewritten
-    // before `compass`.
-    let mut sorted: Vec<&str> = known_ids.iter().map(|s| s.as_str()).collect();
-    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-
-    let chars: Vec<char> = body.chars().collect();
     let mut out = String::with_capacity(body.len() + 64);
     let mut i = 0;
-    while i < chars.len() {
-        // Are we inside a string literal? If so, copy through to
-        // the closing quote.
-        if chars[i] == '"' || chars[i] == '\'' {
-            let quote = chars[i];
-            out.push(chars[i]);
-            i += 1;
-            while i < chars.len() && chars[i] != quote {
-                out.push(chars[i]);
-                i += 1;
-            }
-            if i < chars.len() {
-                out.push(chars[i]);
-                i += 1;
-            }
+    while let Some(c) = body[i..].chars().next() {
+        let rest = &body[i..];
+        // Copied through as they are: string literals, up to the closing
+        // quote, and existing `cells[...]` blocks, up to their bracket.
+        let copied = if c == '"' || c == '\'' {
+            rest[1..].find(c).map_or(rest.len(), |end| end + 2)
+        } else if rest.starts_with("cells[") {
+            let mut depth = 0;
+            rest.char_indices()
+                .find(|&(_, c)| {
+                    depth += i32::from(c == '[') - i32::from(c == ']');
+                    c == ']' && depth == 0
+                })
+                .map_or(rest.len(), |(end, _)| end + 1)
+        } else if let Some(id) = index.starting_at(body, i).last() {
+            // The longest, so that `compass-north` wins over `compass`.
+            out.push_str("cells[\"");
+            out.push_str(id);
+            out.push_str("\"]");
+            i += id.len();
             continue;
-        }
-        // Are we inside an existing `cells[...]` block? Track
-        // bracket depth.
-        if chars[i] == 'c' && i + 5 < chars.len() && &body[i..i + 5] == "cells" {
-            // Check it's followed by `[`.
-            if i + 5 < chars.len() && chars[i + 5] == '[' {
-                out.push_str("cells[");
-                i += 6;
-                let mut depth = 1;
-                while i < chars.len() && depth > 0 {
-                    if chars[i] == '[' {
-                        depth += 1;
-                    } else if chars[i] == ']' {
-                        depth -= 1;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        // Try to match a known id at this position.
-        let mut matched = false;
-        for id in &sorted {
-            let id_chars: Vec<char> = id.chars().collect();
-            if i + id_chars.len() > chars.len() {
-                continue;
-            }
-            let mut equal = true;
-            for (j, c) in id_chars.iter().enumerate() {
-                if chars[i + j] != *c {
-                    equal = false;
-                    break;
-                }
-            }
-            if !equal {
-                continue;
-            }
-            let left_ok = if i == 0 {
-                true
-            } else {
-                let prev = chars[i - 1];
-                !prev.is_alphanumeric() && prev != '_' && prev != '.'
-            };
-            let right_ok = if i + id_chars.len() == chars.len() {
-                true
-            } else {
-                let next = chars[i + id_chars.len()];
-                !next.is_alphanumeric() && next != '_' && next != '.'
-            };
-            if left_ok && right_ok {
-                out.push_str(&format!("cells[\"{}\"]", id));
-                i += id_chars.len();
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            out.push(chars[i]);
-            i += 1;
-        }
+        } else {
+            c.len_utf8()
+        };
+        out.push_str(&rest[..copied]);
+        i += copied;
     }
     out
+}
+
+/// The rhai engine all formulas share. Building one registers its whole
+/// standard library, which took longer than most formulas do; it holds no
+/// state between runs.
+fn shared_engine() -> &'static Engine {
+    static ENGINE: OnceCell<Engine> = OnceCell::new();
+    ENGINE.get_or_init(|| {
+        let mut engine = Engine::new();
+        register_helpers(&mut engine);
+        engine
+    })
 }
 
 /// Evaluate a formula cell. Looks up the per-context cache first, then
