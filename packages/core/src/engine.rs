@@ -55,7 +55,7 @@
 //!   never drops events.
 
 use once_cell::sync::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -69,6 +69,7 @@ use crate::cells::{
 };
 use crate::context::{context_key, empty_context, extend_context};
 use crate::error::{Error, Result};
+use crate::names::NameIndex;
 use crate::types::{
     now_millis, CallerContext, Cell, CellDef, CellId, CellKind, CellStatus, CellValue,
     EvaluationTrace, SheetDef, SubscriptionId,
@@ -236,12 +237,11 @@ impl QuiltEngine {
                 }
             })
             .collect();
+        let index = NameIndex::new(ids.iter().map(String::as_str));
         for (id, expr) in formula_deps {
-            for known_id in &ids {
-                if known_id == &id {
-                    continue;
-                }
-                if expr_contains_token(&expr, known_id) {
+            let body = expr.strip_prefix('=').unwrap_or(&expr);
+            for known_id in index.mentioned_in(body) {
+                if known_id != id {
                     self.add_dep_locked(&mut cells, &id, known_id);
                 }
             }
@@ -304,17 +304,7 @@ impl QuiltEngine {
                 let cell = cells.get(&id_norm).expect("checked above");
                 Ok(evaluate_value(cell, &full_ctx))
             }
-            CellKind::Formula => {
-                // Build a snapshot of dep values.
-                let snapshot = self.build_formula_snapshot(&id_norm, &full_ctx);
-                let cells = self.cells.read();
-                let cell = cells.get(&id_norm).expect("checked above");
-                let result = evaluate_formula(cell, &snapshot, &full_ctx);
-                // Cache and store.
-                drop(cells);
-                self.cache_result(&id_norm, &full_ctx, &result);
-                Ok(result)
-            }
+            CellKind::Formula => Ok(self.evaluate_formulas(&id_norm, full_ctx)),
             CellKind::Api | CellKind::Program | CellKind::Router => {
                 self.evaluate_effectful(&id_norm, &full_ctx, None)
             }
@@ -551,67 +541,137 @@ impl QuiltEngine {
     // Internal
     // =========================================================================
 
-    /// Build a snapshot of dependency values for a formula.
+    /// Work out a formula, and first the formulas it needs.
+    ///
+    /// An explicit stack rather than recursion: a long chain of formulas
+    /// must not run out of the thread's stack, which ends the process. Each
+    /// formula is worked out once however many others share it, and a ring
+    /// of formulas is an error that names its cells.
+    fn evaluate_formulas(&self, id: &str, ctx: CallerContext) -> CellValue {
+        /// One formula on the way down, and the formulas it still needs.
+        struct Step {
+            id: CellId,
+            ctx: CallerContext,
+            needs: Vec<CellId>,
+        }
+
+        if let Some(hit) = self.cached(id, &ctx) {
+            self.cache_result(id, &ctx, &hit);
+            return hit;
+        }
+
+        let step = |id: CellId, ctx: CallerContext| Step {
+            needs: self.formulas_read_by(&id),
+            id,
+            ctx,
+        };
+        let mut done: HashMap<CellId, CellValue> = HashMap::new();
+        let mut open: HashSet<CellId> = HashSet::from([id.to_string()]);
+        let mut path = vec![step(id.to_string(), ctx)];
+        loop {
+            let top = path.last_mut().expect("the first step is returned from");
+            if let Some(need) = top.needs.pop() {
+                if done.contains_key(&need) {
+                    continue;
+                }
+                if open.contains(&need) {
+                    let from = path.iter().position(|s| s.id == need).unwrap_or(0);
+                    let mut ring: Vec<&str> = path[from..].iter().map(|s| s.id.as_str()).collect();
+                    ring.push(&need);
+                    let error =
+                        CellValue::err(format!("circular reference: {}", ring.join(" -> ")));
+                    // The formula that closes the ring carries the error, and
+                    // so does everything on the way back to where we began.
+                    for s in &path {
+                        self.cache_result(&s.id, &s.ctx, &error);
+                    }
+                    return error;
+                }
+                let need_ctx = short_trace(extend_context(&top.ctx, need.clone(), None));
+                if let Some(hit) = self.cached(&need, &need_ctx) {
+                    done.insert(need, hit);
+                    continue;
+                }
+                open.insert(need.clone());
+                path.push(step(need, need_ctx));
+                continue;
+            }
+
+            let Step { id, ctx, .. } = path.pop().expect("just looked at it");
+            open.remove(&id);
+            let snapshot = self.build_formula_snapshot(&id, &ctx, &done);
+            let result = {
+                let cells = self.cells.read();
+                match cells.get(&id) {
+                    Some(cell) => evaluate_formula(cell, &snapshot, &ctx),
+                    None => CellValue::err(format!("no such cell: {id}")),
+                }
+            };
+            self.cache_result(&id, &ctx, &result);
+            if path.is_empty() {
+                return result;
+            }
+            done.insert(id, result);
+        }
+    }
+
+    /// The good answer this cell already has for this context, if any.
+    fn cached(&self, id: &str, ctx: &CallerContext) -> Option<CellValue> {
+        let cells = self.cells.read();
+        let hit = cells.get(id)?.context_cache.get(&context_key(ctx))?;
+        (hit.is_ready() && hit.error.is_none()).then(|| hit.clone())
+    }
+
+    /// The formulas among a cell's dependencies.
+    fn formulas_read_by(&self, id: &str) -> Vec<CellId> {
+        let cells = self.cells.read();
+        let Some(cell) = cells.get(id) else {
+            return Vec::new();
+        };
+        cell.dependencies
+            .iter()
+            .filter(|d| {
+                cells
+                    .get(*d)
+                    .is_some_and(|c| c.def.kind == CellKind::Formula)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The values a formula reads. `done` holds the formulas among them,
+    /// already worked out. Programs run here, because until they do they
+    /// have no value at all; every other cell gives the value it holds.
     fn build_formula_snapshot(
         &self,
         formula_id: &str,
         caller_ctx: &CallerContext,
+        done: &HashMap<CellId, CellValue>,
     ) -> HashMap<CellId, Value> {
-        // Collect the dependency list and kinds under a single
-        // read lock, then drop the lock before recursive calls.
-        let (deps, dep_kinds): (Vec<CellId>, Vec<(CellId, crate::types::CellKind)>) = {
+        let deps: Vec<(CellId, CellKind)> = {
             let cells = self.cells.read();
-            let cell = match cells.get(formula_id) {
-                Some(c) => c,
-                None => return HashMap::new(),
+            let Some(cell) = cells.get(formula_id) else {
+                return HashMap::new();
             };
-            let dep_kinds: Vec<(CellId, crate::types::CellKind)> = cell
-                .dependencies
+            cell.dependencies
                 .iter()
                 .filter_map(|d| cells.get(d).map(|c| (d.clone(), c.def.kind)))
-                .collect();
-            (cell.dependencies.iter().cloned().collect(), dep_kinds)
+                .collect()
         };
 
-        // Pre-evaluate formula AND program dependencies. The
-        // engine's `get` does this for formulas (which is
-        // needed for the per-context cache lookup) and for
-        // programs (which need to actually run to produce a
-        // value at all). Value and sensor cells already have
-        // their value, so we skip them.
-        for (dep_id, kind) in &dep_kinds {
-            if matches!(
-                kind,
-                crate::types::CellKind::Formula | crate::types::CellKind::Program
-            ) {
-                let _ = self.get(dep_id, caller_ctx.clone());
-            }
+        // `get` takes the lock itself, so it must not be held here.
+        for (dep_id, _) in deps.iter().filter(|(_, k)| *k == CellKind::Program) {
+            let _ = self.get(dep_id, caller_ctx.clone());
         }
 
-        // Build the snapshot. For formula deps, look up the
-        // value in `context_cache` for the DEP's own extended
-        // context (i.e., the parent's context with `caller =
-        // dep_id`). For other deps, use the cell's most recent
-        // value (non-formula cells don't have per-context
-        // caches in the same way).
         let cells = self.cells.read();
-        deps.iter()
-            .filter_map(|dep_id| {
-                let dep = cells.get(dep_id)?;
-                let value = if dep.def.kind == crate::types::CellKind::Formula {
-                    // The dep was evaluated with the extended
-                    // context where caller = dep_id. Look it up
-                    // under that key.
-                    let dep_ctx = extend_context(caller_ctx, dep_id.clone(), None);
-                    let dep_key = context_key(&dep_ctx);
-                    dep.context_cache
-                        .get(&dep_key)
-                        .map(|v| v.data.clone())
-                        .unwrap_or(Value::Null)
-                } else {
-                    dep.value.data.clone()
+        deps.into_iter()
+            .filter_map(|(dep_id, _)| {
+                let value = match done.get(&dep_id) {
+                    Some(v) => v.data.clone(),
+                    None => cells.get(&dep_id)?.value.data.clone(),
                 };
-                Some((dep_id.clone(), value))
+                Some((dep_id, value))
             })
             .collect()
     }
@@ -689,75 +749,63 @@ impl QuiltEngine {
         Ok(result)
     }
 
-    /// Propagate a change to all dependents.
+    /// Tell everything downstream of a change that it is out of date.
+    ///
+    /// Each cell passes the news on once, so shared cells do not multiply
+    /// the work, a ring ends, and a long chain needs no stack.
     fn propagate(&self, changed_id: &str, ctx: &CallerContext) {
-        // Collect dependents under a read lock.
-        let dependents: Vec<CellId> = {
-            let cells = self.cells.read();
-            cells
-                .get(changed_id)
-                .map(|c| c.dependents.iter().cloned().collect())
-                .unwrap_or_default()
-        };
-
-        // Mark formula/value dependents as stale. We clear
-        // the data to `Null` so callers can't accidentally read
-        // a stale value. The next `get` re-evaluates and
-        // re-populates both `cell.value` and `context_cache`.
-        for dep_id in &dependents {
-            let mut cells = self.cells.write();
-            if let Some(dep) = cells.get_mut(dep_id) {
-                if dep.def.kind == CellKind::Formula || dep.def.kind == CellKind::Value {
-                    dep.value = CellValue {
-                        data: Value::Null,
-                        status: CellStatus::Stale,
-                        computed_at: None,
-                        error: None,
-                        effects: Vec::new(),
+        let mut told: HashSet<CellId> = HashSet::from([changed_id.to_string()]);
+        let mut queue = vec![changed_id.to_string()];
+        while let Some(id) = queue.pop() {
+            let mut heard: Vec<CellId> = Vec::new();
+            {
+                let mut cells = self.cells.write();
+                let Some(cell) = cells.get(&id) else {
+                    continue;
+                };
+                let dependents: Vec<CellId> = cell.dependents.iter().cloned().collect();
+                for dep_id in dependents {
+                    let Some(dep) = cells.get_mut(&dep_id) else {
+                        continue;
                     };
-                    dep.context_cache.clear();
-                }
-            }
-        }
-
-        // Fire listeners.
-        for dep_id in &dependents {
-            let listener_data = {
-                let cells = self.cells.read();
-                cells.get(dep_id).map(|c| {
-                    (
-                        c.def.kind == CellKind::Listener,
-                        c.def.watch.clone(),
-                        c.value.clone(),
-                        c.def.action.clone(),
-                    )
-                })
-            };
-            if let Some((true, watch, _current, _action)) = listener_data {
-                if watch.iter().any(|w| w == changed_id) {
-                    // The actual action firing happens via the
-                    // listener cell evaluator in a future iteration.
-                    // For MVP we just record the trace.
-                    if self.options.tracing {
-                        let mut trace_ctx = ctx.clone();
-                        trace_ctx.caller = Some(dep_id.clone());
-                        self.record_trace(EvaluationTrace {
-                            cell_id: dep_id.clone(),
-                            started_at: now_millis(),
-                            completed_at: Some(now_millis()),
-                            duration_ms: Some(0),
-                            context: trace_ctx,
-                            effects: vec![],
-                            error: None,
-                        });
+                    // For now a listener only leaves a trace; running its
+                    // action is still to come.
+                    if dep.def.kind == CellKind::Listener && dep.def.watch.contains(&id) {
+                        heard.push(dep_id.clone());
                     }
+                    if !told.insert(dep_id.clone()) {
+                        continue;
+                    }
+                    // Clear the data to `Null` so nobody reads an old value by
+                    // accident. The next `get` works it out again.
+                    if matches!(dep.def.kind, CellKind::Formula | CellKind::Value) {
+                        dep.value = CellValue {
+                            data: Value::Null,
+                            status: CellStatus::Stale,
+                            computed_at: None,
+                            error: None,
+                            effects: Vec::new(),
+                        };
+                        dep.context_cache.clear();
+                    }
+                    queue.push(dep_id);
                 }
             }
-        }
-
-        // Recurse.
-        for dep_id in &dependents {
-            self.propagate(dep_id, ctx);
+            if self.options.tracing {
+                for cell_id in heard {
+                    let mut trace_ctx = ctx.clone();
+                    trace_ctx.caller = Some(cell_id.clone());
+                    self.record_trace(EvaluationTrace {
+                        cell_id,
+                        started_at: now_millis(),
+                        completed_at: Some(now_millis()),
+                        duration_ms: Some(0),
+                        context: trace_ctx,
+                        effects: vec![],
+                        error: None,
+                    });
+                }
+            }
         }
     }
 
@@ -860,24 +908,14 @@ impl ProgramRuntime for EngineRuntime {
 // Helpers
 // =============================================================================
 
-/// Naive token-containment check. The TypeScript version uses
-/// `RegExp` with word boundaries; we approximate with character
-/// classification here. Sufficient for the MVP.
-fn expr_contains_token(expr: &str, id: &str) -> bool {
-    let body = expr.strip_prefix('=').unwrap_or(expr);
-    for (i, _) in body.match_indices(id) {
-        let before = body[..i].chars().last();
-        let after = body[i + id.len()..].chars().next();
-        let is_word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-        if before.map(is_word_char).unwrap_or(false) {
-            continue;
-        }
-        if after.map(is_word_char).unwrap_or(false) {
-            continue;
-        }
-        return true;
+/// Keep the last callers of a long chain. Every formula in a chain stores
+/// its trace, so whole ones would take memory with the square of its length.
+fn short_trace(mut ctx: CallerContext) -> CallerContext {
+    const KEEP: usize = 64;
+    if ctx.trace.len() > KEEP {
+        ctx.trace.drain(..ctx.trace.len() - KEEP);
     }
-    false
+    ctx
 }
 
 /// Drive an async future to completion on the current Tokio runtime

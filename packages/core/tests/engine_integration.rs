@@ -398,3 +398,121 @@ fn subscribe_to_a_cell() {
     // is a known TODO; the test exercises the API surface.
     let _ = result;
 }
+
+// =============================================================================
+// Shapes that used to be slow, or stop the process
+// =============================================================================
+
+fn sheet_of(cells: Vec<CellDef>) -> SheetDef {
+    let mut sheet: SheetDef = serde_json::from_value(serde_json::json!({
+        "id": "shapes", "cells": []
+    }))
+    .unwrap();
+    sheet.cells = cells;
+    sheet
+}
+
+/// `x0` is a value; `x1..=xn` are formulas made by `expr`.
+fn ladder(n: usize, expr: impl Fn(usize) -> String) -> Arc<QuiltEngine> {
+    let mut cells = vec![make_value_cell("x0", serde_json::json!(1))];
+    for i in 1..=n {
+        cells.push(make_formula_cell(&format!("x{i}"), &expr(i), vec![]));
+    }
+    let engine = engine();
+    let sheet = sheet_of(cells);
+    engine.load_sheet(sheet).unwrap();
+    engine
+}
+
+fn read(engine: &QuiltEngine, id: &str) -> quilt_core::CellValue {
+    engine.get(id, Default::default()).unwrap()
+}
+
+#[test]
+fn formulas_in_a_ring_are_an_error_that_names_the_ring() {
+    let engine = ladder(3, |i| format!("x{} + 1", if i == 1 { 3 } else { i - 1 }));
+    let value = read(&engine, "x1");
+    assert!(value.is_error());
+    let message = value.error.unwrap().message;
+    assert_eq!(message, "circular reference: x1 -> x3 -> x2 -> x1");
+}
+
+#[test]
+fn a_cell_that_needs_a_ring_does_not_stop_the_process() {
+    let engine = ladder(3, |i| match i {
+        1 => "x2 + x0".into(),
+        2 => "x1 + 1".into(),
+        _ => "x1 + 1".into(),
+    });
+    assert!(read(&engine, "x3").is_error());
+    // Telling a ring about a change has to end too.
+    engine
+        .set("x0", serde_json::json!(5), Default::default())
+        .unwrap();
+    assert!(read(&engine, "x1").is_error());
+}
+
+#[test]
+fn a_value_keeps_what_it_was_set_to_when_its_ring_hears_of_it() {
+    let mut v = make_value_cell("v", serde_json::json!(1));
+    v.deps = vec!["f".into()];
+    let engine = engine();
+    let sheet = sheet_of(vec![v, make_formula_cell("f", "v + 1", vec![])]);
+    engine.load_sheet(sheet).unwrap();
+    engine
+        .set("v", serde_json::json!(41), Default::default())
+        .unwrap();
+    assert_eq!(read(&engine, "f").data, serde_json::json!(42));
+}
+
+#[test]
+fn a_chain_of_twenty_thousand_formulas_does_not_run_out_of_stack() {
+    let n = 20_000;
+    let engine = ladder(n, |i| format!("x{} + 1", i - 1));
+    assert_eq!(
+        read(&engine, &format!("x{n}")).data,
+        serde_json::json!(n + 1)
+    );
+    engine
+        .set("x0", serde_json::json!(10), Default::default())
+        .unwrap();
+    assert_eq!(
+        read(&engine, &format!("x{n}")).data,
+        serde_json::json!(n + 10)
+    );
+}
+
+#[test]
+fn shared_formulas_are_worked_out_once() {
+    // Each cell reads the two before it: 2^60 paths, 120 cells.
+    let engine = ladder(120, |i| {
+        if i == 1 {
+            "x0".into()
+        } else {
+            format!("(x{} + x{}) % 1000", i - 1, i - 2)
+        }
+    });
+    let mut pair = (1i64, 1i64);
+    for _ in 2..=120 {
+        pair = (pair.1, (pair.0 + pair.1) % 1000);
+    }
+    assert_eq!(read(&engine, "x120").data, serde_json::json!(pair.1));
+    engine
+        .set("x0", serde_json::json!(0), Default::default())
+        .unwrap();
+    assert_eq!(read(&engine, "x120").data, serde_json::json!(0));
+}
+
+#[test]
+fn a_formula_with_letters_outside_ascii_still_reads_other_cells() {
+    let engine = engine();
+    let sheet = sheet_of(vec![
+        make_value_cell("café", serde_json::json!("noir")),
+        make_formula_cell("order", r#""ééé: " + cells["café"] + "/" + café"#, vec![]),
+    ]);
+    engine.load_sheet(sheet).unwrap();
+    assert_eq!(
+        read(&engine, "order").data,
+        serde_json::json!("ééé: noir/noir")
+    );
+}
