@@ -52,7 +52,7 @@ loaded examples/bilge-pump/sheet.yaml (5 cells)
 40 cm against an 80 cm threshold: `false`. All quiet. Now let the water rise. Start the server:
 
 ```sh
-./target/release/quilt-web --sheet examples/bilge-pump/sheet.yaml --bind 127.0.0.1
+./target/release/quilt-web --sheet examples/bilge-pump/sheet.yaml
 ```
 
 and in another terminal:
@@ -62,7 +62,7 @@ curl localhost:8080/api/cell/bilge.level -d 85.0 -H 'content-type: application/j
 curl localhost:8080/api/cell/pump.should_run     # {"data":true,"status":"ready",...}
 ```
 
-The bilge rose past the threshold and the formula flipped to `true` on its own. No glue code. (Leave out `--bind` and the server listens on every interface, with no login. Nothing here drives a real relay yet: `pump.relay` is the cell an adapter would watch.)
+The bilge rose past the threshold and the formula flipped to `true` on its own. No glue code. (The server has no login, so it listens on this machine only; `--bind 0.0.0.0` opens it to the network. Nothing here drives a real relay yet: `pump.relay` is the cell an adapter would watch.)
 
 `quilt --help` lists the rest: `inspect`, `get`, `set`, `tui`, `serve` (the whole sheet as an MCP server, every named cell a tool), and the journal below. Ten more sheets are in [examples/](examples/).
 
