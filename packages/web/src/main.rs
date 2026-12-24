@@ -30,8 +30,8 @@ struct Args {
     #[arg(long, default_value = "8080")]
     port: u16,
 
-    /// Bind address.
-    #[arg(long, default_value = "0.0.0.0")]
+    /// Bind address. There is no login: opening it to the network is a choice to make.
+    #[arg(long, default_value = "127.0.0.1")]
     bind: String,
 
     /// Directory of static files to serve at `/` (default: bundled www/).

@@ -1,14 +1,13 @@
 // THE CANONICAL FORM, CHECKED AGAINST THE SHARED VECTORS.
 //
 // `compat/canonical-vectors.json` is the shared artefact behind the claim in
-// `docs/cell-ledger.md` that "every quilt tier (Rust, TS, Go) produces
-// byte-identical preimages from the same data".
+// `docs/cell-ledger.md` that every tier turns the same data into the same
+// bytes.
 //
-// The Rust and Python tiers already share `compat/golden.json` and are
-// genuinely differential-tested. The Go tier had its own golden -- a
-// different spec, a different sheet, a different chain envelope -- so for Go
-// the claim was ASSERTED, not checked. And the TypeScript tier the spec
-// names does not exist.
+// The Rust and Python tiers also share `compat/golden.json`. The Go tier has
+// its own golden -- a different spec, a different sheet, a different chain
+// envelope -- so this file is what ties Go to the others. The TypeScript
+// tier (SuperInstance/quilt) reads a copy of it.
 //
 // **THE CANONICAL FORM IS THE PART ALL THE TIERS MUST AGREE ON, AND IT IS
 // THE PART THAT IS SMALL AND CHECKABLE.** So it gets its own vector file, and
@@ -20,7 +19,7 @@
 // Run:
 //   cargo test -p quilt-core --test quilt_canonical_vectors -- --nocapture
 
-use quilt_core::ledger::{canonical_json, sha256};
+use quilt_core::ledger::{canonical_json, parse_lossless, sha256};
 use serde_json::Value;
 
 /// The vectors, COMPILED IN -- the same idiom as the sibling conformance
@@ -81,4 +80,28 @@ fn the_canonical_form_matches_the_shared_vectors() {
         );
     }
     eprintln!("canonical vectors: {} cases match", cases.len());
+}
+
+/// Hashes are forever: cases are appended, the first 40 never change.
+#[test]
+fn the_first_forty_vectors_are_frozen() {
+    let doc: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+    let first = Value::from(doc["cases"].as_array().unwrap()[..40].to_vec());
+    assert_eq!(
+        sha256::hex(canonical_json(&first).as_bytes()),
+        "4c2fc5df272616fd581ac9f84d39b3d8cb7a09faa1ef2127dcb7f763ba4838b9"
+    );
+}
+
+#[test]
+fn json_text_reads_as_the_shared_vectors_say() {
+    let doc: Value = serde_json::from_str(VECTORS_JSON).unwrap();
+    for c in doc["text_cases"].as_array().unwrap() {
+        let got = parse_lossless(c["text"].as_str().unwrap())
+            .ok()
+            .map(|v| canonical_json(&v));
+        assert_eq!(got.as_deref(), c["canonical"].as_str(), "{}", c["name"]);
+        let sha = got.map(|g| sha256::hex(g.as_bytes()));
+        assert_eq!(sha.as_deref(), c["sha256"].as_str(), "{}", c["name"]);
+    }
 }

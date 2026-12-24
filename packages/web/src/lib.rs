@@ -237,8 +237,8 @@ async fn cell_events(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/sheet", get(get_sheet))
-        .route("/api/cell/:id", get(get_cell).post(set_cell))
-        .route("/api/cell/:id/stream", get(cell_events))
+        .route("/api/cell/{id}", get(get_cell).post(set_cell))
+        .route("/api/cell/{id}/stream", get(cell_events))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -279,5 +279,50 @@ impl TapSheet for Arc<QuiltEngine> {
         // For the MVP, we use the file path as the engine id.
         // Sheet id is informational.
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(addr: SocketAddr, head: &str, body: &str) -> String {
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let text = format!(
+            "{head} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(text.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    /// The bilge fills past the threshold, over HTTP.
+    #[tokio::test]
+    async fn a_posted_reading_flips_the_formula() {
+        let engine = QuiltEngine::new("t").into_arc();
+        engine
+            .load_sheet(
+                parse_sheet(
+                    "id: t\ncells:\n  - {id: level, kind: sensor, source: simulated, default: 40.0}\n  \
+                     - {id: pump, kind: formula, expr: '=level >= 80.0'}\n",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(AppState::new(engine));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let before = request(addr, "GET /api/cell/pump", "").await;
+        assert!(before.contains(r#""data":false"#), "{before}");
+        let set = request(addr, "POST /api/cell/level", "85.0").await;
+        assert!(set.starts_with("HTTP/1.1 204"), "{set}");
+        let after = request(addr, "GET /api/cell/pump", "").await;
+        assert!(after.contains(r#""data":true"#), "{after}");
     }
 }

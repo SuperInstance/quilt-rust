@@ -26,7 +26,9 @@ description = "A spreadsheet where every cell is a live, addressable capability.
 [workspace.dependencies]
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# float_roundtrip: without it some decimals parse one digit off, and a hash
+# over parsed JSON then differs from every other language.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_norway = "0.9"
 
 # Async runtime

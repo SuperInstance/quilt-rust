@@ -7,11 +7,22 @@
 //!   4. GHOST     - find paper that should exist by shape proximity
 //!   5. TICK      - re-balance the canon
 //!
-//! This is a Rust no_std-friendly port — no external deps, just std for HashMap.
+//! No external deps, just std for HashMap.
 //!
-//! Phase 251 of the polyformalism canon. The 5-substrate claim (C, Rust,
-//! Python, Verilog, VHDL) is now extended: the Live Canon idea runs in all
-//! 5 languages. The shape and operations are byte-equivalent by design.
+//! Phase 251 of the polyformalism canon: the Live Canon idea, read from Rust.
+//!
+//! ## What gets hashed
+//!
+//! Two different FNV-1a 64 hashes live here. They are not interchangeable.
+//!
+//! - [`cell_hash`] covers one whole cell: `type(1) || id(8 LE) ||
+//!   dials(32 LE) || neighbors(8*N LE)`. This is the serialization of the
+//!   JavaScript worker (quilt-live-canon, `worker.js`), and the one the
+//!   canary `0xe435d91d6d92a1d8` belongs to. A test computes it.
+//! - [`state_hash`], and [`LiveCanon::state_hash`] with it, covers the
+//!   **dials only**: no type byte, no ids, no neighbours. It is not the
+//!   worker's `stateHash`, which runs over whole cells, so the two give
+//!   different numbers for the same papers.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -65,11 +76,15 @@ pub fn cell_to_dials(cell: &Cell) -> Dials {
     ]
 }
 
-/// FNV-1a 64-bit hash (matches Python implementation).
+/// FNV-1a 64-bit hash of a string's UTF-8 bytes.
 pub fn fnv1a_64(s: &str) -> u64 {
+    fnv1a_64_bytes(s.as_bytes())
+}
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xCBF29CE484222325;
-    for byte in s.bytes() {
-        h ^= byte as u64;
+    for byte in bytes {
+        h ^= *byte as u64;
         h = h.wrapping_mul(0x00000100000001B3);
     }
     h
@@ -79,7 +94,21 @@ fn hash_str(s: &str) -> u64 {
     fnv1a_64(s)
 }
 
-/// State hash for a fabric (matches Python QufFile.state_hash).
+/// Hash of one whole cell: FNV-1a 64 over `type(1) || id(8 LE) ||
+/// dials(32 LE) || neighbors(8*N LE)`, with the type byte `0x01`.
+///
+/// The same bytes as `cellHash` in quilt-live-canon's `worker.js`.
+/// Neighbours are hashed in the order given.
+pub fn cell_hash(id: u64, dials: &Dials, neighbors: &[u64]) -> u64 {
+    let mut bytes = vec![0x01];
+    bytes.extend(id.to_le_bytes());
+    bytes.extend(dials.iter().flat_map(|d| d.to_le_bytes()));
+    bytes.extend(neighbors.iter().flat_map(|n| n.to_le_bytes()));
+    fnv1a_64_bytes(&bytes)
+}
+
+/// State hash for a fabric: FNV-1a 64 over the dials alone, in the order
+/// given. It does not see ids or neighbours; see [`cell_hash`] for those.
 pub fn state_hash(dials: &[Dials]) -> u64 {
     let mut h: u64 = 0xCBF29CE484222325;
     for cell in dials {
@@ -133,9 +162,11 @@ impl LiveCanon {
     }
 
     fn recompute_state_hash(&mut self) {
-        let mut all_dials: Vec<&Dials> = self.dials.values().collect();
-        all_dials.sort_by_key(|d| d[0]);
-        let owned: Vec<Dials> = all_dials.iter().map(|&d| *d).collect();
+        // By paper number, which is also the order of dial 0 as far as that
+        // dial can tell papers apart (it stops at 500).
+        let mut by_number: Vec<(&u32, &Dials)> = self.dials.iter().collect();
+        by_number.sort();
+        let owned: Vec<Dials> = by_number.iter().map(|(_, d)| **d).collect();
         self.state_hash = state_hash(&owned);
     }
 
@@ -671,6 +702,39 @@ mod tests {
         let h = fnv1a_64("F115");
         // Just verify it produces a non-zero hash
         assert!(h > 0);
+        // The published FNV-1a 64 test vectors for "" and "a".
+        assert_eq!(fnv1a_64(""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a_64("a"), 0xaf63dc4c8601ec8c);
+    }
+
+    #[test]
+    fn test_cell_hash_is_the_canary() {
+        // id 1, dials 1..=16, neighbours 2, 3, 4: the test cell of the
+        // README and of quilt-live-canon.
+        let dials: Dials = std::array::from_fn(|i| i as u16 + 1);
+        assert_eq!(cell_hash(1, &dials, &[2, 3, 4]), 0xe435d91d6d92a1d8);
+        // Every part of the cell is under the hash.
+        assert_ne!(cell_hash(2, &dials, &[2, 3, 4]), 0xe435d91d6d92a1d8);
+        assert_ne!(cell_hash(1, &dials, &[2, 3]), 0xe435d91d6d92a1d8);
+        assert_ne!(cell_hash(1, &[0; 16], &[2, 3, 4]), 0xe435d91d6d92a1d8);
+        // The dials-only hash of the same cell is a different number.
+        assert_ne!(state_hash(&[dials]), 0xe435d91d6d92a1d8);
+    }
+
+    #[test]
+    fn test_state_hash_deterministic_past_paper_500() {
+        // From 500 up every paper has the same dial 0, so sorting by that
+        // dial left them in HashMap order, which changes from run to run.
+        let build = |numbers: &mut dyn Iterator<Item = u32>| {
+            let mut canon = LiveCanon::new();
+            numbers.for_each(|n| canon.add(make_paper(n, 1, 1, vec![])));
+            canon.state_hash
+        };
+        assert_eq!(
+            build(&mut (490..520)),
+            build(&mut (490..520).rev()),
+            "insertion order must not matter"
+        );
     }
 
     #[test]

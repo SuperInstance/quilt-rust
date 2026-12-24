@@ -202,5 +202,224 @@
    "total_surprise": 47.5,
    "mean_surprise": 15.833333333333334
   }
+ },
+ "op_e_null_prior": {
+  "rule": "null is a state, so it is a prediction too. An entry whose prior state or explicit forecast is null carries `expected: null` and a scored `imbalance`. Only an entry with no prior at all (the first one of a ledger without genesis, no forecast given) leaves both fields out. The two hash differently.",
+  "transcripts": [
+   {
+    "name": "the state passes through null",
+    "cell": "door.last_visitor",
+    "records": [
+     {
+      "input": 1.0,
+      "output": 1.0,
+      "ts": 1000
+     },
+     {
+      "input": null,
+      "output": null,
+      "ts": 2000
+     },
+     {
+      "input": 2.5,
+      "output": 2.5,
+      "ts": 3000
+     }
+    ],
+    "ledger": {
+     "cell_id": "door.last_visitor",
+     "genesis": null,
+     "genesis_ts": null,
+     "state": 2.5,
+     "next_seq": 4,
+     "next_ticket": 1,
+     "entries": [
+      {
+       "seq": 1,
+       "ts": 1000,
+       "input": {
+        "side": "input",
+        "value": 1.0,
+        "ts": 1000
+       },
+       "output": {
+        "side": "output",
+        "value": 1.0,
+        "ts": 1000
+       },
+       "provenance": {
+        "origin": "system"
+       },
+       "delta": {
+        "before": null,
+        "after": 1.0,
+        "changed": true,
+        "magnitude": 1.0
+       },
+       "prev_hash": "87aface28e57493decbde3e8bc7ab416c261c1b3d3434a15ce2deb26b6866afe",
+       "hash": "930f10776dd57938f22e1c975726ccd4c639d409e275c100892811fe2576787b"
+      },
+      {
+       "seq": 2,
+       "ts": 2000,
+       "input": {
+        "side": "input",
+        "value": null,
+        "ts": 2000
+       },
+       "output": {
+        "side": "output",
+        "value": null,
+        "ts": 2000
+       },
+       "provenance": {
+        "origin": "system"
+       },
+       "delta": {
+        "before": 1.0,
+        "after": null,
+        "changed": true,
+        "magnitude": 1.0
+       },
+       "expected": 1.0,
+       "imbalance": 1.0,
+       "prev_hash": "930f10776dd57938f22e1c975726ccd4c639d409e275c100892811fe2576787b",
+       "hash": "b4901956281f4bfdd713bac4e5e84be1d4286df670190cd011621edea73d5759"
+      },
+      {
+       "seq": 3,
+       "ts": 3000,
+       "input": {
+        "side": "input",
+        "value": 2.5,
+        "ts": 3000
+       },
+       "output": {
+        "side": "output",
+        "value": 2.5,
+        "ts": 3000
+       },
+       "provenance": {
+        "origin": "system"
+       },
+       "delta": {
+        "before": null,
+        "after": 2.5,
+        "changed": true,
+        "magnitude": 1.0
+       },
+       "expected": null,
+       "imbalance": 1.0,
+       "prev_hash": "b4901956281f4bfdd713bac4e5e84be1d4286df670190cd011621edea73d5759",
+       "hash": "129c7d04fa0c5ac40edb57b7eae9b22844a2dff52a03de5cdad72b88411bf5b9"
+      }
+     ],
+     "pending": []
+    }
+   },
+   {
+    "name": "a declared genesis of null",
+    "cell": "fresh.sensor",
+    "genesis": null,
+    "genesis_ts": 0,
+    "records": [
+     {
+      "input": 7.0,
+      "output": 7.0,
+      "ts": 1000
+     }
+    ],
+    "ledger": {
+     "cell_id": "fresh.sensor",
+     "genesis": null,
+     "genesis_ts": 0,
+     "state": 7.0,
+     "next_seq": 2,
+     "next_ticket": 1,
+     "entries": [
+      {
+       "seq": 1,
+       "ts": 1000,
+       "input": {
+        "side": "input",
+        "value": 7.0,
+        "ts": 1000
+       },
+       "output": {
+        "side": "output",
+        "value": 7.0,
+        "ts": 1000
+       },
+       "provenance": {
+        "origin": "system"
+       },
+       "delta": {
+        "before": null,
+        "after": 7.0,
+        "changed": true,
+        "magnitude": 1.0
+       },
+       "expected": null,
+       "imbalance": 1.0,
+       "prev_hash": "6cfef7754db81b5ddff9d2fb2d0b71518e1b99769ef5035494a4ae2f8d386e9b",
+       "hash": "ff50685552dc97ce8fabc946b5c2533fd72aec198df1d6b5d5df941bc64fa0eb"
+      }
+     ],
+     "pending": []
+    }
+   },
+   {
+    "name": "an explicit forecast of null",
+    "cell": "bilge.level",
+    "genesis": 1.5,
+    "genesis_ts": 0,
+    "records": [
+     {
+      "input": 1.5,
+      "output": 1.5,
+      "ts": 1000,
+      "expected": null
+     }
+    ],
+    "ledger": {
+     "cell_id": "bilge.level",
+     "genesis": 1.5,
+     "genesis_ts": 0,
+     "state": 1.5,
+     "next_seq": 2,
+     "next_ticket": 1,
+     "entries": [
+      {
+       "seq": 1,
+       "ts": 1000,
+       "input": {
+        "side": "input",
+        "value": 1.5,
+        "ts": 1000
+       },
+       "output": {
+        "side": "output",
+        "value": 1.5,
+        "ts": 1000
+       },
+       "provenance": {
+        "origin": "system"
+       },
+       "delta": {
+        "before": 1.5,
+        "after": 1.5,
+        "changed": false,
+        "magnitude": 0.0
+       },
+       "expected": null,
+       "imbalance": 1.0,
+       "prev_hash": "483fb1ef63d8679a78c97eac7a7d8fd1a25db009fd02036af3d43acd1314c554",
+       "hash": "9422c290a1855cf5337a727bbff948523e561f458d439f648d0c261b01c9de32"
+      }
+     ],
+     "pending": []
+    }
+   }
+  ]
  }
 }

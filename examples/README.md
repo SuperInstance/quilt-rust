@@ -4,6 +4,7 @@ Working Quilt sheets you can run, study, and modify.
 
 | Example | What it shows |
 |---|---|
+| [bilge-pump](./bilge-pump/) | One sensor, one threshold, one relay. The first sheet to run. |
 | [boat-autopilot](./boat-autopilot/) | Sensors + PID + voice intent + model router. The killer demo. |
 | [agent-dashboard](./agent-dashboard/) | Tasks, status, shared human + agent workspace. The "agent mission control" pattern. |
 | [model-router](./model-router/) | Caller-aware model selection. Row/column/identity-based routing. |

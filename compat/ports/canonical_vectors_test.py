@@ -2,14 +2,13 @@
 """THE CANONICAL FORM, CHECKED AGAINST THE SHARED VECTORS.
 
 `compat/canonical-vectors.json` is the shared artefact behind the claim in
-`docs/cell-ledger.md` that "every quilt tier (Rust, TS, Go) produces
-byte-identical preimages from the same data".
+`docs/cell-ledger.md` that every tier turns the same data into the same
+bytes.
 
-The Rust and Python tiers already share `compat/golden.json` and are
-genuinely differential-tested. The Go tier had its own golden -- a
-different spec, a different sheet, a different chain envelope -- so for Go
-the claim was ASSERTED, not checked. And the TypeScript tier the spec
-names does not exist.
+The Rust and Python tiers also share `compat/golden.json`. The Go tier has
+its own golden -- a different spec, a different sheet, a different chain
+envelope -- so this file is what ties Go to the others. The TypeScript
+tier (SuperInstance/quilt) reads a copy of it.
 
 **THE CANONICAL FORM IS THE PART ALL THE TIERS MUST AGREE ON, AND IT IS
 THE PART THAT IS SMALL AND CHECKABLE.** So it gets its own vector file, and

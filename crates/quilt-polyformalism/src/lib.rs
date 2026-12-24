@@ -30,8 +30,10 @@
 //!   `quilt-c`, the wasm-friendly port is `quilt-core-wasm`).
 //! - Zero allocations on the hot path (the engine reuses the
 //!   caller's buffer).
-//! - Hashing: a tiny FNV-1a (matches the C port's choice).
-//!   Real substrates swap this for the platform's native hash.
+//! - Hashing: a tiny FNV-1a, the C port's choice of function. The bytes
+//!   under it are not the C port's, so PROOF state hashes differ between
+//!   the two: see [`fnv1a64`]. Real substrates swap this for the
+//!   platform's native hash.
 
 #![deny(missing_docs)]
 #![cfg_attr(not(test), no_std)]
@@ -311,7 +313,8 @@ impl ProofRing {
     /// Append one entry for the given value.
     pub fn append(&mut self, v: &Value, tick: u64, version: u64) {
         let cap = self.ring.len();
-        // state_hash = FNV-1a of the active value (matches the C port).
+        // state_hash = FNV-1a of the active value, type name first (the C
+        // port mixes a type number instead, so its hash differs).
         let h = fnv1a64(v);
         let mut state_hash = [0u8; 32];
         for i in 0..4 {
@@ -486,10 +489,18 @@ impl PnCounter {
 }
 
 // ─────────────────────────────────────────────────────────────────
-// FNV-1a (matches the C port)
+// FNV-1a (the C port's function, over different bytes)
 // ─────────────────────────────────────────────────────────────────
 
-/// FNV-1a 64-bit hash of a value's active bytes.
+/// FNV-1a 64-bit hash of one value: `len(type name) || type name ||
+/// active bytes` (8 LE for int and float, 1 for bool, UTF-8 for str,
+/// none for null).
+///
+/// The C port (`hash_state` in quilt-c's `src/proof.c`) starts from the
+/// two low bytes of a type *number* where this has the type *name*, so
+/// the same value hashes differently there. Neither covers a cell's id,
+/// dials or neighbours, so neither is the hash of the canary
+/// `0xe435d91d6d92a1d8`; that is `live_canon::cell_hash`.
 pub fn fnv1a64(v: &Value) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, b: u8| {
@@ -1050,8 +1061,8 @@ impl QufFile {
             p += 2;
             self.buf[p..p + 4].copy_from_slice(&e.walk_count.to_le_bytes());
             p += 4;
-            for i in 0..self.edge_k as usize {
-                self.buf[p..p + 2].copy_from_slice(&e.ladder[i].to_le_bytes());
+            for bucket in &e.ladder[..self.edge_k as usize] {
+                self.buf[p..p + 2].copy_from_slice(&bucket.to_le_bytes());
                 p += 2;
             }
         }

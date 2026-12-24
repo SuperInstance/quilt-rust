@@ -91,6 +91,10 @@ engine.ledgers["bilge.level"].reconcile()  # the books balance
   avoids the case by writing floats.
 * **Int/float distinction is preserved** through arithmetic and into
   the canonical hash preimage (`85` and `85.0` are different bytes).
+* **Read JSON that you will hash with `parse_lossless`**, not
+  `json.loads`: `-0` is a float, and integers past 64 bits are refused.
+* **`expected=None` is a forecast of null.** Leave the argument out for
+  the default (the state stays as it was).
 * **`%` is the JS truncated remainder** (sign of dividend):
   `-7 % 360 == -7`.
 * Formula recomputes post the **dependency snapshot** (dep values in

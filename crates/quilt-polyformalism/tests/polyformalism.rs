@@ -395,3 +395,10 @@ fn quf_proof_section_optional() {
     assert!(g.proof.is_some());
     assert_eq!(g.proof.as_ref().unwrap().len(), 64);
 }
+
+#[test]
+fn fnv1a64_covers_the_type_name_and_the_bytes_and_nothing_else() {
+    // FNV-1a 64 over `3 "int"` and 42 as 8 bytes, little-endian. quilt-c
+    // starts from the type number instead and gets 0x85f8a2575c550ab5.
+    assert_eq!(fnv1a64(&Value::Int(42)), 0x8b15430ed1615361);
+}
