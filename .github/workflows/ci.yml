@@ -41,6 +41,52 @@ jobs:
       - name: Test
         run: cargo test --all-features --workspace
 
+  hashes:
+    name: hashes (quilt-core alone, oldest and newest serde_json)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # One crate at a time, because a workspace build shares features between
+      # crates and would hide one that quilt-core forgot to ask for.
+      - name: Newest serde_json
+        run: cargo test -p quilt-core --lib --test quilt_canonical_vectors --test quilt_compat_conformance
+      # 1.0.140 spells 1e16 where later releases spell 1e+16. A dependency
+      # version must not move a hash.
+      - name: serde_json 1.0.140
+        run: |
+          cargo update -p serde_json --precise 1.0.140
+          cargo test -p quilt-core --lib --test quilt_canonical_vectors --test quilt_compat_conformance
+
+  python:
+    name: python binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Conformance (golden.json, stdlib only)
+        run: python3 bindings/python/tests/test_compat.py
+      - name: Canonical vectors
+        run: python3 compat/ports/canonical_vectors_test.py
+
+  go:
+    name: go binding
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+      - run: go vet ./...
+      # Includes the canonical vectors, and the seals of the stored Rust ledgers.
+      - run: go test ./...
+
   clippy:
     name: clippy (-D warnings)
     runs-on: ubuntu-latest
