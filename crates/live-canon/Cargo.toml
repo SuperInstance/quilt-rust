@@ -2,7 +2,7 @@
 name = "live-canon"
 version = "0.2.0"
 edition = "2021"
-description = "Live Canon — read the AI-Writings canon as a navigable cell fabric. 7 operations: NAVIGATE, CONFLUENCE, LINEAGE, GHOST, TICK, CLAIM, DRILL. Polyformal: byte-exact with Python, JS, C99, Verilog, VHDL."
+description = "Live Canon — read the AI-Writings canon as a navigable cell fabric. 7 operations: NAVIGATE, CONFLUENCE, LINEAGE, GHOST, TICK, CLAIM, DRILL."
 license = "MIT"
 repository = "https://github.com/SuperInstance/quilt-rust"
 
