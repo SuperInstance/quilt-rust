@@ -1037,7 +1037,8 @@ impl CellLedger {
             .count();
 
         let scored: Vec<f64> = self.entries.iter().filter_map(|e| e.imbalance).collect();
-        let total_surprise: f64 = scored.iter().sum();
+        // (The sum of no floats is -0.0 in Rust; adding 0.0 makes it 0.0.)
+        let total_surprise = scored.iter().sum::<f64>() + 0.0;
         let mean_surprise = if scored.is_empty() {
             None
         } else {
@@ -1086,7 +1087,7 @@ impl CellLedger {
             .last()
             .map(|e| e.delta.after.clone())
             .unwrap_or_else(|| self.genesis.clone().unwrap_or(Value::Null));
-        let surprise = entries.iter().filter_map(|e| e.imbalance).sum();
+        let surprise = entries.iter().filter_map(|e| e.imbalance).sum::<f64>() + 0.0;
         Replay {
             cell_id: self.cell_id.clone(),
             until_ts,
@@ -1478,6 +1479,10 @@ mod tests {
         ledger.record(json!(2.5), json!(2.5), 3); // scored against null
         assert_eq!(ledger.entries()[0].expected, None);
         assert_eq!(ledger.entries()[2].expected, Some(Value::Null));
+        assert!(CellLedger::new("empty")
+            .reconcile()
+            .total_surprise
+            .is_sign_positive());
 
         let restored = save_and_load(&ledger);
         assert_eq!(restored.entries()[0].expected, None);

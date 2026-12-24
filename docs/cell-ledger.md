@@ -7,7 +7,7 @@
 > ledger where the *imbalance* (surprise / prediction-error) is a first-class
 > recorded value.
 
-Status: working prototype (pure data structure + serde, 16 unit tests,
+Status: working prototype (pure data structure + serde, unit tests and shared vectors,
 `cargo test -p quilt-core`). Not yet wired into engine evaluation — see
 [Integration path](#9-integration-path--scope).
 
@@ -98,9 +98,17 @@ One entry per transaction:
 - **`expected` is hashed into the seal.** A prediction cannot be rewritten
   after the outcome is known. This is what makes a ledger usable as honest
   training data (§8).
-- The first entry of a genesis-less ledger records `expected: null` /
-  `imbalance: null` — with no prior, no surprise is claimed. Never fake a
-  number (the kernel's rule for κ; the same discipline here).
+- The first entry of a genesis-less ledger has no prior, so no surprise is
+  claimed: `expected` and `imbalance` are **left out** of the entry. Never
+  fake a number (the kernel's rule for κ; the same discipline here).
+- **`null` is a state, and absence is not.** When the prior state is `null`
+  (a cell that went to null, or a declared genesis of null), or a caller
+  forecasts `null`, the entry carries `"expected": null` and a scored
+  `imbalance`. The two cases hash differently, so a reader must keep "the
+  field is null" apart from "there is no field". `compat/golden.json`
+  (`op_e_null_prior`) has a stored ledger for each. The seal covers an entry
+  as it was written: entries from before this rule was spelled out, where the
+  Python tier left out a null forecast, still verify.
 
 The distance metric `value_distance` is total over JSON values: numbers give
 `|a − b|`; equal values give `0`; arrays score the mean of element-wise
@@ -121,9 +129,34 @@ where `e` includes `prev_hash`, and `canonical_json` is exactly:
 
 - compact JSON, no whitespace;
 - object keys sorted by UTF-8 byte order (insertion order is irrelevant);
-- integers rendered as integers; floats as Rust's shortest-round-trip
-  decimal (serde_json / ryū semantics — e.g. `2.5`, `40.0`);
+- integers rendered as integers, from `i64::MIN` to `u64::MAX`;
+- floats as the shortest decimal that reads back the same, always marked as
+  floats. If two are equally short the nearer one, and on an exact tie the
+  even digit (`574536394552473.25` is `574536394552473.2`). Plain decimals for
+  `1e-5 <= |x| < 1e16` (`2.5`, `40.0`, `0.00001`), outside that an exponent
+  that always has its sign (`1e+16`, `1e-6`);
 - strings via standard JSON escaping.
+
+The spelling belongs to this document and not to a library. serde_json 1.0.140
+writes `1e16` where 1.0.157 writes `1e+16`; `ledger.rs` spells floats itself, so
+that a dependency update cannot move a hash. A ledger written by an older build
+of this crate, linked to a serde_json that wrote `1e16`, and holding floats of
+1e16 or more, was sealed over the other spelling and will not verify.
+
+**Reading JSON text** has two hazards of its own, and one rule:
+
+- `-0` is the float `-0.0`. No integer has a sign on zero.
+- An integer outside `i64::MIN ..= u64::MAX` is **refused**. serde_json would
+  read it as a float and Python as an exact integer, so there is no shared
+  answer to give.
+
+The parser that keeps this rule is `parse_lossless` in Rust and Python,
+`parseLossless` in TypeScript and `value.ParseJSON` in Go (which holds `i64`
+only, and also refuses what is above it). Two things are left as they were, so
+that no existing hash moves: a plain `serde_json::from_str` still turns such an
+integer into a float, and Python's `canonical_json` still writes one out in full.
+
+This is not RFC 8785 (JCS): that sorts keys by UTF-16 and writes `40.0` as `40`.
 
 The chain root for an empty ledger is the **genesis commit**:
 
@@ -144,10 +177,14 @@ first entry. Consequences:
 - **Bit-for-bit portability.** SHA-256 and the canonical form are pinned by
   this document and `ledger.rs` (the hash is implemented inline — zero new
   dependencies — precisely so the specification travels with the code). A
-  TypeScript or Python port that implements the same canonical rules
+  port that implements the same canonical rules
   reproduces the same chain hashes from the same entries: the polyformal
   property (one kernel, many languages, differential-tested) applied to the
-  ledger. Known hazard: JavaScript renders `40.0` as `40`; ports must
+  ledger. The Python port writes and verifies this chain; the TypeScript one
+  ([quilt](https://github.com/SuperInstance/quilt), `packages/core/src/ledger.ts`)
+  verifies it; the Go one shares the canonical form but keeps **its own chain
+  envelope** (`quilt-edge/1`, see [bindings/go](../bindings/go/README.md)), so a
+  Go chain hash is not comparable with a Rust one. Known hazard: JavaScript renders `40.0` as `40`; ports must
   preserve float-vs-int distinction to stay on-chain.
 - **Aggregation by Merkle-style citation.** A corpus that consumed ledgers
   at head `H` can be re-derived exactly; any later append produces a

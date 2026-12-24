@@ -45,6 +45,13 @@ Every cell transaction records one edge:
  "provenance":"<sha256 hex>", "chain":"<sha256 hex>"}
 ```
 
+**This is not the Rust chain.** The Rust and Python tiers write
+`quilt-cell-ledger/1` (`docs/cell-ledger.md`): another entry shape, another seal,
+another way to link. The same transactions give different chain hashes there. What
+Go shares with them is the canonical JSON underneath, checked against
+`compat/canonical-vectors.json`; a test here also recomputes the seals of the Rust
+ledgers stored in `compat/golden.json`.
+
 Pinned semantics (a port that implements these reproduces the hashes in
 `golden.json` bit-for-bit):
 
@@ -74,6 +81,8 @@ whitespace, object keys sorted by UTF-8 byte order, standard JSON string
 escaping (no HTML escaping, no `/` escape), and **integers render as
 integers while floats keep a decimal point or exponent** (`40` vs `40.0`,
 ryū/serde_json semantics — the JS `40.0 → 40` hazard is handled here).
+Read JSON text with `value.ParseJSON`, not `json.Unmarshal`. Integers are `int64`
+here, and a larger one is refused; the other tiers go up to `u64::MAX`.
 
 ## Engine semantics
 

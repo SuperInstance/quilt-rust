@@ -145,7 +145,7 @@ bit-for-bit claim in this contract stands on it:
 1. **Compact JSON** — no whitespace.
 2. **Object keys sorted by UTF-8 byte order** — insertion order is irrelevant.
 3. **Integers render as integers; floats as shortest-round-trip decimal with
-   the float marker preserved** (serde_json / ryū semantics: `2.5` → `2.5`,
+   the float marker preserved** (the exact spelling is in `cell-ledger.md` §4: `2.5` → `2.5`,
    `85.0` → `85.0`, `85` → `85`). The float/int distinction is part of the
    hash preimage. *(Found and fixed while landing this contract: the reference
    `canonical_number` had been rendering `85.0` as `"85"`, diverging from the
@@ -157,8 +157,8 @@ bit-for-bit claim in this contract stands on it:
 Known port hazards:
 
 - **JavaScript renders `85.0` as `85`** (`JSON.stringify`, number→string). A
-  TS port must tag floats and emit the `.0`. Python's `json.dumps` and
-  serde_json/ryū agree with the pin by default.
+  TS port must tag floats and emit the `.0`. Python's `json.dumps` writes
+  `1e-05` and `1e-07` where the pin says `0.00001` and `1e-7`.
 - **Do not re-serialize** a parsed edge with a stock serializer and expect
   chain agreement — canonical form is a function, not a library default.
 
@@ -180,6 +180,7 @@ enough to run in every CI on every substrate.
 | **(c) reactive propagation order** | the graph walk is a *deterministic* topological order: Kahn's algorithm over the affected closure, ties broken by lexicographic (UTF-8 byte) address order | `expected_order` list + the engine's dependency sets must equal the golden `graph` |
 | **(d) edge record** | before/after/delta/imbalance/provenance per §1 | scalar, vector, and null-prior vectors |
 | **(e) ledger chain-hash + reconcile** | seals are bit-for-bit; the books balance | fixed 3-record transcript → per-entry `prev_hash`/`hash`, `chain_hash`, full reconcile report |
+| **(e) null as a prior** (`op_e_null_prior`) | a null state is a prediction, a missing one is not | 3 transcripts with the whole stored ledger |
 
 **The portable formula subset** (what golden formulas may use, and all tiers
 must evaluate): float arithmetic (`+ − * /` on floats), comparisons, `abs`,
@@ -218,7 +219,11 @@ conforming tier may declare, following the polyformal kernel's precedent
 ¹ e.g. Bessel ratios, log-space κ — the Julia/R/Python representation tier's
 bread. ² e.g. `vmf_fit`-class solvers, model fits consuming ledger corpora.
 
-Per-tier declarations (the conformance class each tier claims):
+Per-tier declarations (the conformance class a tier has to meet to join; a row
+here is a target, not a test result). What is really tested, and where, is in
+the [README table](../README.md#what-is-tested-where). In particular the Go tier
+keeps its own chain envelope and so does not meet column (e), and the Julia and R
+ports still spell floats the old way (`1e16`, `1e-5`):
 
 | Tier | (a) read | (b) eval | (c) order | (d) edge | (e) chain | (e′) reconcile |
 | --- | --- | --- | --- | --- | --- | --- |
