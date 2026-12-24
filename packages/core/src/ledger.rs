@@ -186,9 +186,9 @@ pub mod sha256 {
 // ---------------------------------------------------------------------------
 
 /// Canonical JSON: compact, with object keys sorted by UTF-8 byte
-/// order, independent of map insertion order. Numbers render via
-/// serde_json semantics: integers as integers, floats as Rust's
-/// shortest-round-trip form. This exact form is pinned in
+/// order, independent of map insertion order. Integers render as
+/// integers, floats as the shortest decimal that reads back the same
+/// (see [`canonical_float`]). This exact form is pinned in
 /// `docs/cell-ledger.md` so ports reproduce the chain bit-for-bit.
 pub fn canonical_json(v: &Value) -> String {
     let mut out = String::new();
@@ -233,12 +233,112 @@ fn write_canonical(v: &Value, out: &mut String) {
 }
 
 fn canonical_number(n: &serde_json::Number) -> String {
-    // serde_json / ryū semantics, as pinned in docs/cell-ledger.md §4:
-    // integers render as integers, floats as the shortest-round-trip
-    // decimal that keeps the float marker (85.0 -> "85.0", not "85").
-    // Preserving the float/int distinction is what lets JS/Python ports
-    // stay on-chain bit-for-bit.
-    n.to_string()
+    // Integers render as integers, floats keep their marker (85.0 ->
+    // "85.0", not "85"). Preserving that distinction is what lets
+    // JS/Python ports stay on-chain bit-for-bit.
+    if let Some(i) = n.as_i64() {
+        i.to_string()
+    } else if let Some(u) = n.as_u64() {
+        u.to_string()
+    } else {
+        canonical_float(n.as_f64().unwrap_or(f64::NAN))
+    }
+}
+
+/// The spelling of a float, as pinned in `docs/cell-ledger.md` §4: the
+/// shortest digits that read back the same; plain decimals for
+/// `1e-5 <= |f| < 1e16`, always with a point; outside that an exponent,
+/// always with its sign (`1e+16`, `1e-6`).
+///
+/// Written out here and not left to serde_json, whose spelling is not
+/// stable: 1.0.140 prints `1e16` where 1.0.157 prints `1e+16`, and a
+/// dependency update must never move a hash. Non-finite floats have no
+/// JSON form and render as `null`.
+fn canonical_float(f: f64) -> String {
+    if !f.is_finite() {
+        return "null".to_string();
+    }
+    // `{:e}` finds how many digits it takes, but settles an exact tie
+    // upwards. Asking for that many digits settles it to the even one, as
+    // ryu, Python and JavaScript do. (Just above a power of two the nearest
+    // decimal can miss where a farther one reads back: keep that one.)
+    let shortest = format!("{f:e}");
+    let places = shortest
+        .split_once('e')
+        .and_then(|(mantissa, _)| mantissa.split_once('.'))
+        .map_or(0, |(_, fraction)| fraction.len());
+    let nearest = format!("{f:.places$e}");
+    let scientific = if nearest.parse() == Ok(f) {
+        nearest
+    } else {
+        shortest
+    };
+
+    let (mantissa, exponent) = scientific.split_once('e').expect("`{:e}` writes an e");
+    let exp: i32 = exponent.parse().expect("`{:e}` writes an integer exponent");
+    if !(-5..16).contains(&exp) {
+        return format!("{mantissa}e{exp:+}");
+    }
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    let digits = mantissa.trim_start_matches('-').replace('.', "");
+    if exp < 0 {
+        let zeros = "0".repeat((-exp - 1) as usize);
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    let whole = exp as usize + 1;
+    let padded = format!("{digits:0<width$}", width = whole + 1);
+    format!("{sign}{}.{}", &padded[..whole], &padded[whole..])
+}
+
+/// Parse JSON text for hashing, refusing numbers the tiers cannot share.
+///
+/// Integers run from `i64::MIN` to `u64::MAX`. Past that serde_json reads
+/// an integer as a float, silently, and other languages do not, so the
+/// same text would hash differently. This refuses it instead, as the
+/// TypeScript and Python `parse_lossless` do. `-0` reads as the float
+/// `-0.0` (no integer type has a minus zero).
+pub fn parse_lossless(text: &str) -> Result<Value> {
+    let value =
+        serde_json::from_str(text).map_err(|e| Error::other(format!("invalid JSON: {e}")))?;
+
+    // The text is valid JSON from here on, so digits outside a string are
+    // always part of a number.
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        rest = &rest[at..];
+        let end = if rest.starts_with('"') {
+            string_end(rest)
+        } else {
+            let number = |c: char| c.is_ascii_digit() || "+-.eE".contains(c);
+            let end = rest.find(|c| !number(c)).unwrap_or(rest.len());
+            let token = &rest[..end];
+            if !token.contains(['.', 'e', 'E'])
+                && token.parse::<i64>().is_err()
+                && token.parse::<u64>().is_err()
+            {
+                return Err(Error::other(format!(
+                    "integer {token} is outside the 64-bit range the tiers share"
+                )));
+            }
+            end
+        };
+        rest = &rest[end..];
+    }
+    Ok(value)
+}
+
+/// Length of the JSON string literal that `s` starts with, quotes included.
+fn string_end(s: &str) -> usize {
+    let mut escaped = false;
+    for (i, b) in s.bytes().enumerate().skip(1) {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return i + 1,
+            _ => {}
+        }
+    }
+    s.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -415,9 +515,16 @@ pub struct LedgerEntry {
     /// The before→after edge of the cell's state.
     pub delta: Delta,
     /// The prediction this entry was scored against. `None` only when
-    /// no prior existed (first entry of a genesis-less ledger).
+    /// no prior existed (first entry of a genesis-less ledger), and then
+    /// the field is left out. `Some(Value::Null)` is a prediction that
+    /// the state is null, and is written as `null`: the two hash
+    /// differently, so reading must keep them apart.
     /// Hashed into `hash` — forecasts cannot be rewritten later.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub expected: Option<Value>,
     /// The surprise: `value_distance(expected, output)`. Under the
     /// default persistence prior (`expected == before`) this equals
@@ -429,6 +536,12 @@ pub struct LedgerEntry {
     pub prev_hash: Hash,
     /// `sha256(canonical_json(this entry minus the hash field))`.
     pub hash: Hash,
+}
+
+/// A field that is there is `Some`, even when it holds `null`. (serde's
+/// own `Option` reads `null` as `None`.)
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl LedgerEntry {
@@ -799,7 +912,10 @@ impl CellLedger {
 
         // A prior exists if the cell had a genesis or has already
         // completed an entry. Without one, no surprise is claimed.
-        let has_prior = self.genesis.is_some() || !self.entries.is_empty();
+        // (A null genesis reads back from JSON as `None`; its timestamp
+        // still says that one was declared.)
+        let has_prior =
+            self.genesis.is_some() || self.genesis_ts.is_some() || !self.entries.is_empty();
         let (expected, imbalance) = match expected {
             Some(e) => {
                 let surprise = value_distance(&e, &after);
@@ -1308,5 +1424,166 @@ mod tests {
         // Objects: union of keys, missing key costs 1.0.
         assert!((value_distance(&json!({"a": 1}), &json!({"a": 1, "b": 2})) - 0.5).abs() < 1e-12);
         assert_eq!(value_distance(&json!({}), &json!({})), 0.0);
+    }
+
+    // -- What a stored ledger must survive ----------------------------------
+
+    /// A small fixed xorshift: random-looking f64s, the same every run.
+    fn sample_floats(count: usize) -> Vec<f64> {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        std::iter::from_fn(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            Some(f64::from_bits(x))
+        })
+        .filter(|f| f.is_finite())
+        .take(count)
+        .collect()
+    }
+
+    #[test]
+    fn json_text_with_floats_reads_back_exactly() {
+        // Without serde_json's `float_roundtrip` some decimals parse one
+        // digit off, and then the hash differs from every other language.
+        for f in sample_floats(2_000) {
+            let text = canonical_json(&json!(f));
+            let back: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.as_f64().unwrap().to_bits(), f.to_bits(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_ledger_of_awkward_floats_verifies_after_save_and_load() {
+        let mut ledger = CellLedger::with_genesis("cell.f", json!(0.1), 0);
+        for (ts, f) in sample_floats(200).into_iter().enumerate() {
+            // Scaled so that the distance between two of them stays finite.
+            ledger.record(json!(f / 4.0), json!(f / 4.0), ts as u64);
+        }
+        let restored = save_and_load(&ledger);
+        assert!(restored.verify_chain().intact);
+        assert_eq!(restored.chain_hash(), ledger.chain_hash());
+    }
+
+    fn save_and_load(ledger: &CellLedger) -> CellLedger {
+        serde_json::from_str(&serde_json::to_string(ledger).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_null_prior_survives_save_and_load() {
+        // null is a state a cell can be in, so it is a prediction too.
+        let mut ledger = CellLedger::new("cell.n");
+        ledger.record(json!(1.0), json!(1.0), 1); // no prior: no forecast
+        ledger.record(Value::Null, Value::Null, 2);
+        ledger.record(json!(2.5), json!(2.5), 3); // scored against null
+        assert_eq!(ledger.entries()[0].expected, None);
+        assert_eq!(ledger.entries()[2].expected, Some(Value::Null));
+
+        let restored = save_and_load(&ledger);
+        assert_eq!(restored.entries()[0].expected, None);
+        assert_eq!(restored.entries()[2].expected, Some(Value::Null));
+        assert!(restored.verify_chain().intact);
+        assert!(restored.reconcile().balanced);
+    }
+
+    #[test]
+    fn a_null_genesis_is_still_a_prior_after_save_and_load() {
+        let mut kept = CellLedger::with_genesis("cell.g", Value::Null, 5);
+        let mut stored = save_and_load(&kept);
+        assert_eq!(stored.chain_hash(), kept.chain_hash());
+        let a = kept.record(json!(7.0), json!(7.0), 6);
+        let b = stored.record(json!(7.0), json!(7.0), 6);
+        assert_eq!(a.expected, Some(Value::Null));
+        assert_eq!(a.hash, b.hash);
+    }
+
+    #[test]
+    fn an_entry_that_left_out_a_null_forecast_still_verifies() {
+        // The Python tier used to write such entries. The seal covers the
+        // entry as it was written, so they stay valid.
+        let mut ledger = CellLedger::with_genesis("cell.old", Value::Null, 0);
+        ledger.record(json!(7.0), json!(7.0), 1);
+        ledger.entries[0].expected = None;
+        ledger.entries[0].hash = ledger.entries[0].seal();
+        assert!(save_and_load(&ledger).verify_chain().intact);
+    }
+
+    #[test]
+    fn float_spelling_is_ours_not_the_json_librarys() {
+        for (f, want) in [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (40.0, "40.0"),
+            (-1.5, "-1.5"),
+            (9.99999e-6, "9.99999e-6"),
+            (1e-5, "0.00001"),
+            (-1.2e-5, "-0.000012"),
+            (0.1, "0.1"),
+            (333333333.3333333, "333333333.3333333"),
+            (9999999999999998.0, "9999999999999998.0"),
+            (1e16, "1e+16"),
+            (-1.25e21, "-1.25e+21"),
+            (5e-324, "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+        ] {
+            assert_eq!(canonical_float(f), want);
+        }
+        for f in sample_floats(2_000) {
+            assert_eq!(
+                canonical_float(f).parse::<f64>().unwrap().to_bits(),
+                f.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn a_tie_between_two_shortest_floats_goes_to_the_even_digit() {
+        // Exactly halfway: ...473.2 and ...473.3 are equally short, equally
+        // near, and both read back. Rust's own `{}` says .3; ryu, Python and
+        // JavaScript say .2.
+        assert_eq!(
+            canonical_float(574536394552473.0 + 0.25),
+            "574536394552473.2"
+        );
+        assert_eq!(
+            canonical_float(-574536394552473.0 - 0.75),
+            "-574536394552473.8"
+        );
+
+        // The band where ties happen, and everything else: the digits are
+        // the ones serde_json picks, whatever sign it puts on the exponent.
+        let quarters = (0..2_000).map(|i| 1e14 + 977_777_777.0 * i as f64 + 0.25);
+        for f in quarters.chain(sample_floats(2_000)) {
+            let theirs = serde_json::to_string(&f).unwrap();
+            assert_eq!(
+                canonical_float(f).replace("e+", "e"),
+                theirs.replace("e+", "e")
+            );
+        }
+    }
+
+    #[test]
+    fn parse_lossless_refuses_what_the_tiers_cannot_share() {
+        for (text, want) in [
+            ("-0", "-0.0"),
+            ("[-9223372036854775808]", "[-9223372036854775808]"),
+            ("18446744073709551615", "18446744073709551615"),
+            ("18446744073709551616.0", "1.8446744073709552e+19"),
+            // Digits inside a string are not a number.
+            (
+                r#"{"\"99999999999999999999":1}"#,
+                r#"{"\"99999999999999999999":1}"#,
+            ),
+        ] {
+            assert_eq!(canonical_json(&parse_lossless(text).unwrap()), want);
+        }
+        for text in [
+            "18446744073709551616",
+            r#"{"a":[1,-9223372036854775809]}"#,
+            "1e400",
+            "NaN",
+        ] {
+            assert!(parse_lossless(text).is_err(), "{text} must be refused");
+        }
     }
 }

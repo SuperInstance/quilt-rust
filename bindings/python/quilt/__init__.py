@@ -15,6 +15,7 @@ from .formula import FormulaError, compile_expr
 from .ledger import (
     canonical_json,
     fmt_float,
+    parse_lossless,
     sha256_hex,
     value_distance,
     wire_delta,
@@ -45,6 +46,7 @@ __all__ = [
     "compile_expr",
     "canonical_json",
     "fmt_float",
+    "parse_lossless",
     "sha256_hex",
     "value_distance",
     "wire_delta",

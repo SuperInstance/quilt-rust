@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use quilt_core::ledger::{canonical_json, sha256};
-use quilt_core::{CallerContext, CellLedger, QuiltEngine, SheetDef};
+use quilt_core::{CallerContext, CellLedger, Provenance, QuiltEngine, SheetDef};
 use serde_json::{json, Value};
 
 const TOL_FORMULA: f64 = 1e-12;
@@ -443,7 +443,51 @@ fn quilt_compat_conformance() {
         );
     }
 
+    // (e-null) null as a prior ------------------------------------------------
+
+    {
+        let transcripts = g["op_e_null_prior"]["transcripts"].as_array().unwrap();
+        for t in transcripts {
+            let name = t["name"].as_str().unwrap();
+            // Recorded again from the transcript, and read back from the
+            // stored text: the same ledger both ways.
+            let written = serde_json::to_value(null_prior_ledger(t)).unwrap();
+            assert_eq!(
+                canonical_json(&written),
+                canonical_json(&t["ledger"]),
+                "(e-null) {name}: stored ledger"
+            );
+            let stored: CellLedger = serde_json::from_value(t["ledger"].clone()).unwrap();
+            let report = stored.reconcile();
+            assert!(report.balanced, "(e-null) {name}: {report:?}");
+        }
+        println!(
+            "  [e] null as a prior ............. PASS ({} ledgers)",
+            transcripts.len()
+        );
+    }
+
     println!("RESULT: PASS — reference tier (rust) conforms to quilt-compat/1");
+}
+
+/// Record a transcript of `op_e_null_prior`. A key that is missing means
+/// "not declared"; a key that holds `null` means null.
+fn null_prior_ledger(t: &Value) -> CellLedger {
+    let cell = t["cell"].as_str().unwrap();
+    let mut ledger = match t.get("genesis") {
+        Some(g) => CellLedger::with_genesis(cell, g.clone(), t["genesis_ts"].as_u64().unwrap()),
+        None => CellLedger::new(cell),
+    };
+    for rec in t["records"].as_array().unwrap() {
+        ledger.record_with(
+            rec["input"].clone(),
+            rec["output"].clone(),
+            rec["ts"].as_u64().unwrap(),
+            Provenance::default(),
+            rec.get("expected").cloned(),
+        );
+    }
+    ledger
 }
 
 // -- regeneration helper -------------------------------------------------------
@@ -492,4 +536,13 @@ fn regenerate_golden_reference_values() {
         "reconcile: total_surprise = {:?}, mean_surprise = {:?}, balanced = {}",
         report.total_surprise, report.mean_surprise, report.balanced
     );
+
+    println!("-- op_e_null_prior ledgers --");
+    for t in g["op_e_null_prior"]["transcripts"].as_array().unwrap() {
+        println!(
+            "{} = {}",
+            t["name"].as_str().unwrap(),
+            serde_json::to_string(&null_prior_ledger(t)).unwrap()
+        );
+    }
 }

@@ -19,7 +19,7 @@
 //! `canonical_json` + `sha256::hex`, and the `at` stamp is pinned, so
 //! re-running the generator on an unchanged port is a no-op diff.
 
-use quilt_core::ledger::{canonical_json, sha256};
+use quilt_core::ledger::{canonical_json, parse_lossless, sha256};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -42,21 +42,31 @@ struct Doc {
     note: &'static str,
     case_count: usize,
     cases: Vec<Case>,
+    text_note: &'static str,
+    text_cases: Vec<TextCase>,
+}
+
+/// One vector that starts from JSON TEXT: what a port must do BEFORE it
+/// has a value. `canonical` and `sha256` are null when it must refuse.
+#[derive(Serialize)]
+struct TextCase {
+    name: &'static str,
+    text: &'static str,
+    canonical: Option<String>,
+    sha256: Option<String>,
 }
 
 const PURPOSE: &str = "\
 THE SHARED ARTEFACT FOR THE 'ONE KERNEL, MANY LANGUAGES' CLAIM.
 
-docs/cell-ledger.md says 'every quilt tier (Rust, TS, Go) produces byte-identical
-preimages from the same data', and that a port 'reproduces the same chain hashes
-from the same entries'. The Rust and Python tiers SHARE a golden
-(compat/golden.json) and are genuinely differential-tested -- bindings/python/
-tests/test_compat.py PASSES and reproduces the Rust golden's three sealed hashes
-and its chain_hash. The Go tier has its OWN golden: a different spec
-(quilt-go-golden/1), a different sheet, and a DIFFERENT chain envelope
-(sha256_hex(chain_prev + ':' + provenance)). So the claim is ASSERTED for Go, not
-checked. And the TypeScript tier the spec names DOES NOT EXIST -- quilt-rust has
-two .ts files and both are demo sheets.
+docs/cell-ledger.md says that a port 'reproduces the same chain hashes from the
+same entries'. The Rust and Python tiers SHARE a golden (compat/golden.json) and
+are genuinely differential-tested. The Go tier has its OWN golden: a different
+spec (quilt-go-golden/1), a different sheet, and a DIFFERENT chain envelope
+(sha256_hex(chain_prev + ':' + provenance)); what it shares is the canonical form.
+The TypeScript tier lives in its own repo (SuperInstance/quilt, packages/core/src/
+canonical.ts), reads a copy of this file, and verifies chains but does not write
+them.
 
 THE CANONICAL FORM IS THE THING ALL THE TIERS MUST AGREE ON, AND IT IS SMALL
 AND CHECKABLE. So it gets its own vector file: the input, the exact expected
@@ -117,6 +127,15 @@ The int/float hazard remains the one docs/cell-ledger.md names by name --
 stay on-chain.' ECMAScript's JSON.stringify is therefore NOT the rule. The rule
 is ryu/serde_json semantics, and a port that borrows JSON.stringify will pass
 every ordinary case and fail exactly the ones that matter.";
+
+const TEXT_NOTE: &str = "\
+`cases` start from a value. These start from JSON TEXT, because two hazards sit
+in the parser: `-0` has a sign that an integer cannot hold, and an integer past
+64 bits is a float to one language and exact to another. The rule: `-0` is the
+float -0.0; integers run from i64::MIN to u64::MAX and anything past that is
+REFUSED (canonical: null here), since there is no shared answer to give. Each tier
+does this in its lossless parser (parse_lossless, parseLossless, value.ParseJSON).
+The Go tier holds i64 only, so it also refuses integers above i64::MAX.";
 
 fn main() {
     // `json!` is used throughout rather than `Value::from(vec![..])`: the
@@ -250,6 +269,27 @@ fn main() {
             "ordinary decimals, for the record",
             json!([0.1, 0.3, 1.0, 1000.0]),
         ),
+        // -- Two shortest decimals, equally near, both reading back: the
+        //    even digit wins. Rust's own `{}` formatting goes up instead.
+        (
+            "an exact tie between two shortest forms takes the even digit",
+            json!([574536394552473.0 + 0.25, -574536394552473.0 - 0.75]),
+        ),
+        // -- A ledger entry whose forecast is null, and one that has none.
+        //    Two different entries: null is a state, absence is not.
+        (
+            "a sealed entry body scored against null: `expected` is written",
+            json!({
+                "seq": 3, "ts": 3000, "delta": {"before": null, "after": 2.5, "changed": true, "magnitude": 1.0},
+                "expected": null, "imbalance": 1.0
+            }),
+        ),
+        (
+            "a sealed entry body with no prior: `expected` is absent",
+            json!({
+                "seq": 1, "ts": 3000, "delta": {"before": null, "after": 2.5, "changed": true, "magnitude": 1.0}
+            }),
+        ),
     ];
 
     let built: Vec<Case> = cases
@@ -267,6 +307,35 @@ fn main() {
         })
         .collect();
 
+    let text_cases = [
+        ("minus zero is a float: no integer has a sign on zero", "-0"),
+        ("the same inside a structure", r#"{"a":[-0,0,-0.0]}"#),
+        (
+            "the smallest shared integer, i64::MIN",
+            "-9223372036854775808",
+        ),
+        (
+            "the largest shared integer, u64::MAX",
+            "18446744073709551615",
+        ),
+        ("one below i64::MIN is refused", "-9223372036854775809"),
+        ("one above u64::MAX is refused", "[18446744073709551616]"),
+        ("the same size as a float is fine", "18446744073709551616.0"),
+        ("a float too large for f64 is refused", "1e400"),
+    ]
+    .into_iter()
+    .map(|(name, text)| {
+        let canonical = parse_lossless(text).ok().map(|v| canonical_json(&v));
+        let sha256 = canonical.as_ref().map(|c| sha256::hex(c.as_bytes()));
+        TextCase {
+            name,
+            text,
+            canonical,
+            sha256,
+        }
+    })
+    .collect();
+
     let doc = Doc {
         at: "2026-10-19",
         spec: "quilt-canonical-vectors/1",
@@ -275,6 +344,8 @@ fn main() {
         note: NOTE,
         case_count: built.len(),
         cases: built,
+        text_note: TEXT_NOTE,
+        text_cases,
     };
 
     // One-space indent, matching the file's existing shape, so a

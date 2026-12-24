@@ -60,7 +60,7 @@ use std::sync::Mutex;
 use once_cell::sync::Lazy;
 use serde_json::Value;
 
-use quilt_core::ledger::CellLedger;
+use quilt_core::ledger::{canonical_json, CellLedger};
 use quilt_core::types::CallerContext;
 
 /// The ABI version. Bump on any breaking change to the function set,
@@ -272,7 +272,7 @@ pub unsafe extern "C" fn quilt_engine_get(
                 err.message
             ));
         }
-        serde_json::to_string(&value.data).map_err(|e| format!("quilt_engine_get: {e}"))
+        Ok(canonical_json(&value.data))
     }))
 }
 

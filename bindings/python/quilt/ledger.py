@@ -66,7 +66,7 @@ def sha256_hex(data: bytes) -> str:
 
 
 def fmt_float(x: float) -> str:
-    """Shortest-round-trip float rendering, serde_json/ryu style.
+    """Shortest-round-trip float rendering, as docs/cell-ledger.md §4 pins it.
 
     Python's `repr` already yields the shortest round-trip decimal, so
     the DIGITS are never in question here -- only the SPELLING is, and it
@@ -76,9 +76,8 @@ def fmt_float(x: float) -> str:
     1. ryū writes plain decimals iff `-5 < kk <= 16`. `repr` switches to
        exponent form one decade too early on the low side, so `repr(1e-5)`
        is `1e-05` where the Rust writes `0.00001`.
-    2. ryū ALWAYS signs the exponent -- `1e+16`, `1e+100`. `repr` spells a
-       positive exponent with no `+`, so `repr(1e16)` is `1e+16` where the
-       Rust writes `1e+16`.
+    2. `repr` pads the exponent to two digits: `repr(1e-7)` is `1e-07`
+       where the Rust writes `1e-7`. Both always write its sign (`1e+16`).
 
     Both were wrong in the first revision of compat/canonical-vectors.json,
     which this port generated and therefore agreed with by construction.
@@ -119,7 +118,13 @@ def _plain_from_mantissa(mantissa: str, exp: int) -> str:
 
 
 def canonical_json(v) -> str:
-    """Canonical JSON: compact, keys sorted, int/float distinguished."""
+    """Canonical JSON: compact, keys sorted, int/float distinguished.
+
+    Python integers have no upper size, the shared range does
+    (`i64::MIN` to `u64::MAX`). One past it is written out in full here,
+    as it always was, so no stored hash moves, but no other tier will
+    reproduce that hash. `parse_lossless` refuses such a number.
+    """
     out = []
     _write(v, out)
     return "".join(out)
@@ -157,6 +162,39 @@ def _write(v, out: list) -> None:
         out.append("}")
     else:
         raise TypeError(f"cannot canonicalize {type(v).__name__}: {v!r}")
+
+
+def parse_lossless(text: str):
+    """Parse JSON text for hashing, refusing what the tiers cannot share.
+
+    Use this and not `json.loads` when the result will be hashed. The
+    differences: `-0` is the float -0.0 (no integer has a sign on zero;
+    `json.loads` gives 0); integers outside `i64::MIN .. u64::MAX`,
+    floats too large for an f64, and NaN/Infinity raise ValueError.
+    """
+    return json.loads(
+        text, parse_int=_shared_int, parse_float=_finite_float, parse_constant=_not_json
+    )
+
+
+def _shared_int(token: str):
+    if token == "-0":
+        return -0.0
+    n = int(token)
+    if not -(2**63) <= n < 2**64:
+        raise ValueError(f"integer {token} is outside the 64-bit range the tiers share")
+    return n
+
+
+def _finite_float(token: str) -> float:
+    x = float(token)
+    if math.isinf(x):
+        raise ValueError(f"{token} is too large for a 64-bit float")
+    return x
+
+
+def _not_json(token: str):
+    raise ValueError(f"{token} is not JSON")
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +506,8 @@ class CellLedger:
 
         Under the default persistence prior the prediction is the
         cell's `before` state and surprise == edge magnitude. An
-        explicit `expected` is recorded — and hashed — either way.
+        explicit `expected` is recorded — and hashed — either way;
+        `expected=None` is a forecast of null, leave it out for none.
         """
         ts = int(ts)
         return self._append(
@@ -512,16 +551,15 @@ class CellLedger:
         changed = not _serde_eq(before, after)
 
         # A prior exists iff genesis or a completed entry; without one
-        # no surprise is claimed (never fake a number). `expected=None`
-        # means "no forecast supplied" — the persistence prior applies.
+        # no surprise is claimed (never fake a number) and both fields
+        # are left out. A prediction that IS null is written as null, as
+        # the Rust does: the two hash differently.
         has_prior = self._has_genesis or bool(self._entries)
-        if expected is not _UNSET and expected is not None:
-            imbalance = value_distance(expected, after)
+        forecast = {}
+        if expected is not _UNSET:
+            forecast = {"expected": expected, "imbalance": value_distance(expected, after)}
         elif has_prior:
-            expected = before
-            imbalance = magnitude
-        else:
-            expected, imbalance = None, None
+            forecast = {"expected": before, "imbalance": magnitude}
 
         body = {
             "seq": self._next_seq,
@@ -535,12 +573,9 @@ class CellLedger:
                 "changed": changed,
                 "magnitude": magnitude,
             },
+            **forecast,
             "prev_hash": self.chain_hash(),
         }
-        if expected is not None:
-            body["expected"] = expected
-        if imbalance is not None:
-            body["imbalance"] = imbalance
         self._next_seq += 1
         entry = LedgerEntry(body)
         body["hash"] = entry.seal()

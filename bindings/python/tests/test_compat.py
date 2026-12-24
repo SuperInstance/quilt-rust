@@ -39,6 +39,8 @@ from quilt import (  # noqa: E402
     wire_provenance,
     wire_edge,
     CellLedger,
+    LedgerEntry,
+    parse_lossless,
     parse_sheet,
     sheet_from_dict,
     detect_dependencies,
@@ -203,6 +205,33 @@ class OpEChain(unittest.TestCase):
         assert_close(self, "(e) total_surprise", report["total_surprise"], want["total_surprise"], TOL_RECONCILE)
         assert_close(self, "(e) mean_surprise", report["mean_surprise"], want["mean_surprise"], TOL_RECONCILE)
 
+    def test_null_as_a_prior(self):
+        """The same ledgers as the Rust tier, field for field, when a
+        state or a forecast is null (golden op_e_null_prior)."""
+        for t in GOLDEN["op_e_null_prior"]["transcripts"]:
+            with self.subTest(t["name"]):
+                if "genesis" in t:
+                    ledger = CellLedger.with_genesis(t["cell"], t["genesis"], t["genesis_ts"])
+                else:
+                    ledger = CellLedger(t["cell"])
+                for rec in t["records"]:
+                    forecast = {"expected": rec["expected"]} if "expected" in rec else {}
+                    ledger.record(rec["input"], rec["output"], rec["ts"], **forecast)
+                stored = t["ledger"]["entries"]
+                self.assertEqual(
+                    [canonical_json(e.body) for e in ledger.entries],
+                    [canonical_json(e) for e in stored],
+                )
+                self.assertTrue(all(LedgerEntry(e).seal() == e["hash"] for e in stored))
+                self.assertTrue(ledger.reconcile()["balanced"])
+
+    def test_settling_with_a_null_forecast(self):
+        ledger = CellLedger.with_genesis("slow.cell", 1.0, 0)
+        entry = ledger.settle_output(ledger.open_input("?", 1), 1.0, 2, expected=None)
+        self.assertIn("expected", entry.body)
+        self.assertIsNone(entry.expected)
+        self.assertEqual(entry.imbalance, 1.0)
+
     def test_open_input_settle_balances(self):
         ledger = CellLedger("slow.cell")
         ticket = ledger.open_input({"request": 1}, 5_000)
@@ -280,6 +309,24 @@ class CanonicalSerialization(unittest.TestCase):
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         )
+
+
+class LosslessParsing(unittest.TestCase):
+    """JSON text -> value, refusing what the tiers cannot share."""
+
+    def test_shared_text_vectors(self):
+        vectors = json.loads((REPO_ROOT / "compat" / "canonical-vectors.json").read_text("utf-8"))
+        self.assertTrue(vectors["text_cases"])
+        for c in vectors["text_cases"]:
+            with self.subTest(c["name"]):
+                if c["canonical"] is None:
+                    self.assertRaises(ValueError, parse_lossless, c["text"])
+                else:
+                    self.assertEqual(canonical_json(parse_lossless(c["text"])), c["canonical"])
+
+    def test_what_is_not_json_is_refused(self):
+        for text in ("NaN", "[Infinity]", "-Infinity", "01", ""):
+            self.assertRaises(ValueError, parse_lossless, text)
 
 
 class ValueDistance(unittest.TestCase):

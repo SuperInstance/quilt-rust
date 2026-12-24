@@ -3,15 +3,14 @@ package value
 // THE CANONICAL FORM, CHECKED AGAINST THE SHARED VECTORS.
 //
 // `compat/canonical-vectors.json` is the shared artefact behind the claim in
-// `docs/cell-ledger.md` that "every quilt tier (Rust, TS, Go) produces
-// byte-identical preimages from the same data".
+// `docs/cell-ledger.md` that every tier turns the same data into the same
+// bytes.
 //
-// The Rust and Python tiers already share `compat/golden.json` and are
-// genuinely differential-tested. The Go tier had its OWN golden -- a
-// different spec (`quilt-go-golden/1`), a different sheet, and a DIFFERENT
-// chain envelope (sha256_hex(chain_prev + ":" + provenance)) -- so for Go the
-// claim was ASSERTED, not checked. And the TypeScript tier the spec names
-// does not exist.
+// The Rust and Python tiers also share `compat/golden.json`. The Go tier has
+// its OWN golden -- a different spec (`quilt-go-golden/1`), a different sheet,
+// and a DIFFERENT chain envelope (sha256_hex(chain_prev + ":" + provenance))
+// -- so this file is what ties Go to the others. The TypeScript tier
+// (SuperInstance/quilt) reads a copy of it.
 //
 // **THE CANONICAL FORM IS THE PART ALL THE TIERS MUST AGREE ON, AND IT IS
 // THE PART THAT IS SMALL AND CHECKABLE.** So it gets its own vector file, and
@@ -38,7 +37,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -53,54 +51,11 @@ type vectorFile struct {
 		Canonical string          `json:"canonical"`
 		SHA256    string          `json:"sha256"`
 	} `json:"cases"`
-}
-
-// toValue converts a decoded JSON value into the Value union, KEEPING the
-// int/float distinction. The decoder MUST have been created with
-// UseNumber(), or every number arrives as a float64 and the distinction is
-// already gone by the time we get here.
-func toValue(v any) Value {
-	switch x := v.(type) {
-	case nil:
-		return NullV()
-	case bool:
-		return BoolV(x)
-	case string:
-		return StrV(x)
-	case json.Number:
-		s := x.String()
-		if strings.ContainsAny(s, ".eE") {
-			f, err := x.Float64()
-			if err != nil {
-				panic("bad number " + s)
-			}
-			return FloatV(f)
-		}
-		i, err := x.Int64()
-		if err != nil {
-			// An integer too big for int64: keep it exact as a float, but
-			// mark it as a float so the canonical form is honest about it.
-			f, ferr := x.Float64()
-			if ferr != nil {
-				panic("bad number " + s)
-			}
-			return FloatV(f)
-		}
-		return IntV(i)
-	case []any:
-		items := make([]Value, 0, len(x))
-		for _, it := range x {
-			items = append(items, toValue(it))
-		}
-		return ArrV(items)
-	case map[string]any:
-		m := make(map[string]Value, len(x))
-		for k, it := range x {
-			m[k] = toValue(it)
-		}
-		return ObjV(m)
-	}
-	panic(fmt.Sprintf("unsupported type %T", v))
+	TextCases []struct {
+		Name      string  `json:"name"`
+		Text      string  `json:"text"`
+		Canonical *string `json:"canonical"` // null: must be refused
+	} `json:"text_cases"`
 }
 
 func TestTheCanonicalFormMatchesTheSharedVectors(t *testing.T) {
@@ -125,13 +80,11 @@ func TestTheCanonicalFormMatchesTheSharedVectors(t *testing.T) {
 	}
 
 	for _, c := range doc.Cases {
-		var raw any
-		d2 := json.NewDecoder(strings.NewReader(string(c.Value)))
-		d2.UseNumber()
-		if err := d2.Decode(&raw); err != nil {
+		v, err := ParseJSON(string(c.Value))
+		if err != nil {
 			t.Fatalf("%s: cannot decode the value: %v", c.Name, err)
 		}
-		got := Canonical(toValue(raw))
+		got := Canonical(v)
 		if got != c.Canonical {
 			t.Errorf("%s:\n  got  %q\n  want %q", c.Name, got, c.Canonical)
 			continue
@@ -142,6 +95,38 @@ func TestTheCanonicalFormMatchesTheSharedVectors(t *testing.T) {
 		}
 	}
 	t.Logf("canonical vectors: %d cases match (spec %s)", len(doc.Cases), doc.Spec)
+}
+
+// What ParseJSON does with the text cases: the shared answer, a refusal
+// where one is due, and one refusal of its own -- this Value has no unsigned
+// 64-bit integer, and saying so beats hashing a float in its place.
+func TestJSONTextReadsAsTheSharedVectorsSay(t *testing.T) {
+	data, err := os.ReadFile(vectorsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc vectorFile
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.TextCases) == 0 {
+		t.Fatal("no text cases")
+	}
+	const aboveInt64 = "18446744073709551615"
+	for _, c := range doc.TextCases {
+		v, err := ParseJSON(c.Text)
+		if c.Canonical == nil || c.Text == aboveInt64 {
+			if err == nil {
+				t.Errorf("%s: must be refused, got %s", c.Name, Canonical(v))
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", c.Name, err)
+		} else if got := Canonical(v); got != *c.Canonical {
+			t.Errorf("%s: got %s want %s", c.Name, got, *c.Canonical)
+		}
+	}
 }
 
 // A GO PORT THAT FORGOT UseNumber() MUST NOT PASS. This is the negative
